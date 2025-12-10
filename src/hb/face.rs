@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 
 use super::aat::AatTables;
 use super::charmap::{cache_t as cmap_cache_t, Charmap};
+use super::font_funcs::FontFuncs;
 use super::glyph_metrics::GlyphMetrics;
 use super::glyph_names::GlyphNames;
 use super::ot::{LayoutTable, OtCache, OtTables};
@@ -45,6 +46,7 @@ impl ShaperData {
             font: font.clone(),
             instance: None,
             point_size: None,
+            font_funcs: None,
         }
     }
 }
@@ -183,12 +185,14 @@ pub struct ShaperBuilder<'a> {
     font: FontRef<'a>,
     instance: Option<&'a ShaperInstance>,
     point_size: Option<f32>,
+    font_funcs: Option<&'a FontFuncs<'a>>,
 }
 
 impl<'a> ShaperBuilder<'a> {
     /// Sets an optional instance for the shaper.
     ///
     /// This defines the variable font configuration.
+    #[inline(always)]
     pub fn instance(mut self, instance: Option<&'a ShaperInstance>) -> Self {
         self.instance = instance;
         self
@@ -197,8 +201,18 @@ impl<'a> ShaperBuilder<'a> {
     /// Sets the point size for the shaper.
     ///
     /// This controls adjustments provided by the tracking table.
+    #[inline(always)]
     pub fn point_size(mut self, size: Option<f32>) -> Self {
         self.point_size = size;
+        self
+    }
+
+    /// Sets custom font functions for this shaper.
+    ///
+    /// Font functions allow overriding how glyph metrics are retrieved.
+    #[inline(always)]
+    pub fn font_funcs(mut self, funcs: &'a FontFuncs<'a>) -> Self {
+        self.font_funcs = Some(funcs);
         self
     }
 
@@ -228,6 +242,7 @@ impl<'a> ShaperBuilder<'a> {
             glyph_metrics,
             ot_tables,
             aat_tables,
+            font_funcs: self.font_funcs.filter(|f| f.has_any()),
         }
     }
 }
@@ -242,6 +257,7 @@ pub struct hb_font_t<'a> {
     glyph_metrics: GlyphMetrics<'a>,
     pub(crate) ot_tables: OtTables<'a>,
     pub(crate) aat_tables: AatTables<'a>,
+    font_funcs: Option<&'a FontFuncs<'a>>,
 }
 
 impl<'a> crate::Shaper<'a> {
@@ -331,24 +347,45 @@ impl<'a> crate::Shaper<'a> {
     }
 
     pub(crate) fn get_nominal_glyph(&self, c: u32) -> Option<GlyphId> {
+        if let Some(func) = self.font_funcs.and_then(|f| f.nominal_glyph) {
+            return func(c);
+        }
         self.charmap.map(c)
     }
 
     pub(crate) fn get_nominal_variant_glyph(&self, c: u32, vs: u32) -> Option<GlyphId> {
+        if let Some(func) = self.font_funcs.and_then(|f| f.variation_glyph) {
+            return func(c, vs);
+        }
         self.charmap.map_variant(c, vs)
     }
 
     pub(crate) fn glyph_h_advance(&self, glyph: GlyphId) -> i32 {
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_h_advance) {
+            return func(glyph);
+        }
         self.glyph_metrics
             .advance_width(glyph, self.ot_tables.coords)
             .unwrap_or_default()
     }
+
     pub(crate) fn glyph_h_advances(&self, buffer: &mut hb_buffer_t) {
+        // TODO: Offer batch API for this.
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_h_advance) {
+            for (info, pos) in buffer.info.iter().zip(buffer.pos.iter_mut()) {
+                pos.x_advance = func(info.as_glyph());
+            }
+            return;
+        }
+
         self.glyph_metrics
             .populate_advance_widths(buffer, self.ot_tables.coords);
     }
 
     pub(crate) fn glyph_v_advance(&self, glyph: GlyphId) -> i32 {
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_v_advance) {
+            return func(glyph);
+        }
         -self
             .glyph_metrics
             .advance_height(glyph, self.ot_tables.coords)
@@ -356,10 +393,16 @@ impl<'a> crate::Shaper<'a> {
     }
 
     pub(crate) fn glyph_h_origin(&self, glyph: GlyphId) -> i32 {
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_h_origin) {
+            return func(glyph);
+        }
         self.glyph_h_advance(glyph) / 2
     }
 
     pub(crate) fn glyph_v_origin(&self, glyph: GlyphId) -> i32 {
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_v_origin) {
+            return func(glyph);
+        }
         self.glyph_metrics
             .v_origin(glyph, self.ot_tables.coords)
             .unwrap_or_default()
@@ -370,6 +413,18 @@ impl<'a> crate::Shaper<'a> {
         glyph: GlyphId,
         glyph_extents: &mut hb_glyph_extents_t,
     ) -> bool {
+        if let Some(func) = self.font_funcs.and_then(|f| f.glyph_extents) {
+            let extents = func(glyph, self.ot_tables.coords);
+            if let Some(ext) = extents {
+                glyph_extents.x_bearing = ext.x_bearing;
+                glyph_extents.y_bearing = ext.y_bearing;
+                glyph_extents.width = ext.width;
+                glyph_extents.height = ext.height;
+                return true;
+            } else {
+                return false;
+            }
+        }
         if let Some(extents) = self.glyph_metrics.extents(glyph, self.ot_tables.coords) {
             glyph_extents.x_bearing = extents.x_min;
             glyph_extents.y_bearing = extents.y_max;
